@@ -169,3 +169,7 @@ The build creates:
 - `dist/install.sh`
 
 Pushing a version tag such as `v0.2.0` triggers `.github/workflows/release.yml`. The workflow verifies that the tag, `package.json`, plugin manifest, and runtime version match, runs checks, builds all assets, and publishes the GitHub Release automatically.
+
+## CLI transcript usage
+
+Assistant `message.usage` snapshots are the primary per-call token source when present. SQLite token metadata remains the fallback for older transcripts. Qoder CLI 1.1.48 normalizes OpenAI prompt tokens to `input_tokens`, which already includes cache reads; cache tokens are not added again. Repeated snapshots within one assistant block use the last snapshot. Root spans summarize LLM usage; token metrics are emitted only from LLM spans. Missing usage remains absent.

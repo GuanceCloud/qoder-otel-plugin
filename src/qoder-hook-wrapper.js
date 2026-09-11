@@ -78,11 +78,11 @@ function numberValue(value) {
 }
 
 function perCallUsage(usage = {}) {
-  const promptTokens = numberValue(usage.prompt_tokens);
-  const cachedTokens = numberValue(usage.cached_tokens) ?? 0;
+  const promptTokens = numberValue(usage.input_tokens) ?? numberValue(usage.prompt_tokens);
+  const cachedTokens = numberValue(usage.cache_read_input_tokens) ?? numberValue(usage.cached_tokens) ?? 0;
   return {
     inputTokens: promptTokens,
-    outputTokens: numberValue(usage.completion_tokens),
+    outputTokens: numberValue(usage.output_tokens) ?? numberValue(usage.completion_tokens),
     cachedTokens,
     promptTokens,
   };
@@ -368,7 +368,23 @@ function collectLlmEvents(events, tokenRows = []) {
       .filter(Boolean)
       .join("\n");
     const toolCalls = parts.filter((part) => part.type === "tool_call");
+    // Usage is a per-request snapshot, not a stream delta. Use the last
+    // snapshot in this assistant block rather than summing repeated chunks.
+    const usageEvent = current.findLast((event) => {
+      const usage = event.message?.usage;
+      return usage && (numberValue(usage.input_tokens) !== undefined ||
+        numberValue(usage.output_tokens) !== undefined ||
+        numberValue(usage.prompt_tokens) !== undefined ||
+        numberValue(usage.completion_tokens) !== undefined);
+    });
+    const transcriptTokenInfo = usageEvent ? {
+      usage: usageEvent.message.usage,
+      model: { model_key: usageEvent.message.model },
+      requestId: usageEvent.message.usage.request_id,
+      credits: extractCredits(usageEvent.message.usage),
+    } : undefined;
     blocks.push({
+      transcriptTokenInfo,
       startNs,
       endNs,
       text,
@@ -400,7 +416,7 @@ function collectLlmEvents(events, tokenRows = []) {
 
   return blocks.map((block, index) => ({
     ...block,
-    tokenInfo: tokenRows[index],
+    tokenInfo: block.transcriptTokenInfo ?? tokenRows[index],
   }));
 }
 
@@ -731,6 +747,14 @@ function buildSpans(config, hookInput, turn) {
     }));
   }
 
+  // Root is the turn total; token metrics continue to use only LLM spans.
+  for (const field of ["gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens",
+    "gen_ai.usage.cache_read.input_tokens"]) {
+    const values = spans.filter((span) => span.name === "llm")
+      .map((span) => span.attributes[field]).filter((value) => typeof value === "number");
+    if (values.length) spans[0].attributes[field] = values.reduce((sum, value) => sum + value, 0);
+  }
+
   for (const event of turn.toolEvents) {
     const startNs = event.requestNs ?? event.startNs ?? turn.startNs;
     const endNs = event.responseNs ?? event.endNs ?? startNs + 1_000_000n;
@@ -1052,6 +1076,8 @@ process.on("unhandledRejection", (error) => {
   void appendLog("unhandledRejection", { error: error?.message ?? String(error), stack: error?.stack });
 });
 
-runHook().catch(async (error) => {
+export { collectLlmEvents, perCallUsage, parseTurn, buildSpans };
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) runHook().catch(async (error) => {
   await appendLog("failed", { error: error?.message ?? String(error), stack: error?.stack });
 });

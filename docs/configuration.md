@@ -126,3 +126,7 @@ Metrics:
 | `gen_ai.client.token.usage` | Histogram | `{token}` | `llm` span input/output token attributes |
 
 Metrics are derived from the same spans uploaded as traces. `assistant` spans do not generate metrics.
+
+## CLI transcript usage
+
+Assistant `message.usage` snapshots are the primary per-call token source when present. SQLite token metadata remains the fallback for older transcripts. Qoder CLI 1.1.48 normalizes OpenAI prompt tokens to `input_tokens`, which already includes cache reads; cache tokens are not added again. Repeated snapshots within one assistant block use the last snapshot. Root spans summarize LLM usage; token metrics are emitted only from LLM spans. Missing usage remains absent.
