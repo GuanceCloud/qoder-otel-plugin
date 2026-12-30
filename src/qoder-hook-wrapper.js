@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
+import { filterContent } from "./privacy.js";
 import { resolveConfig } from "./qoder-config.js";
 import { buildQoderMetrics } from "./qoder-metrics.js";
 import { qoderMetricsToOtlpProtobufRequest, qoderSpansToOtlpProtobufRequest } from "./qoder-otlp.js";
@@ -64,10 +65,11 @@ function safeJsonParse(value, fallback = undefined) {
   }
 }
 
-function stableStringify(value) {
+function stableStringify(value, depth = 0) {
+  if (depth > 16) return "null";
   if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item)).join(",")}]`;
-  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(",")}}`;
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item, depth + 1)).join(",")}]`;
+  return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableStringify(value[key], depth + 1)}`).join(",")}}`;
 }
 
 function numberValue(value) {
@@ -127,8 +129,7 @@ function textOfContent(content) {
   return content
     .map((item) => {
       if (!item || typeof item !== "object") return "";
-      if (typeof item.text === "string") return item.text;
-      if (typeof item.thinking === "string") return item.thinking;
+      if (item.type === "text" && typeof item.text === "string") return item.text;
       return "";
     })
     .filter(Boolean)
@@ -327,15 +328,53 @@ function makeSpan({ traceId, spanId, parentId, name, startNs, endNs, attributes,
   };
 }
 
-function previewFields(input, output, maxChars) {
-  const inputText = toText(input);
-  const outputText = toText(output);
-  return {
-    input_preview: truncate(inputText, maxChars),
-    input_length: inputText.length,
-    output_preview: truncate(outputText, maxChars),
-    output_length: outputText.length,
-  };
+function previewFields(policy, input, output, maxChars) {
+  const fields = {};
+  const preview = { ...policy, rules: policy.rules?.filter((rule) => rule.path) };
+  for (const [key, source, category] of [["input", input, "userInput"], ["output", output, "assistantOutput"]]) {
+    const value = filterContent(preview, category, key + "_preview", source);
+    if (value === undefined) continue;
+    const text = toText(value);
+    fields[key + "_preview"] = truncate(text, maxChars);
+    fields[key + "_length"] = text.length;
+  }
+  return fields;
+}
+
+// Use source paths even when a tool result becomes an LLM input, or an
+// argument becomes a skill name. Rebuild every copy from filtered content.
+function protectTurn(policy, turn) {
+  const input = (value) => filterContent(policy, "userInput", "gen_ai.input.messages.0.content", value);
+  const output = (value) => filterContent(policy, "assistantOutput", "gen_ai.output.messages.0.content", value);
+  const reasoning = (value) => filterContent(policy, "assistantOutput", "gen_ai.output.thinking", value);
+  const args = (value) => filterContent(policy, "toolArguments", "gen_ai.tool.call.arguments", value);
+  const result = (value) => filterContent(policy, "toolResults", "gen_ai.tool.call.result", value);
+  turn.prompt = input(turn.prompt);
+  turn.output = output(turn.output);
+  for (const event of turn.toolEvents) {
+    event.input = args(event.input);
+    event.result = result(event.result);
+  }
+  for (const event of turn.llmEvents) {
+    event.inputMessages = event.inputMessages.flatMap((message) => {
+      const content = result(message.content);
+      return content === undefined ? [] : [{ ...message, content }];
+    });
+    const parts = [];
+    for (const part of event.outputMessages[0].content) {
+      if (part.type === "tool_call") {
+        const filtered = args(part.arguments);
+        const call = { type: part.type, id: part.id, name: part.name };
+        if (filtered !== undefined) call.arguments = filtered;
+        parts.push(call);
+      } else {
+        const text = part.type === "reasoning" ? reasoning(part.text) : output(part.text);
+        if (text !== undefined) parts.push({ type: part.type, text });
+      }
+    }
+    event.thinking = parts.filter((part) => part.type === "reasoning").map((part) => part.text).join("\n");
+    event.outputMessages = parts.length ? [{ role: "assistant", content: parts }] : [];
+  }
 }
 
 function transcriptFingerprint(events) {
@@ -434,7 +473,7 @@ function parseTurn(events, hookInput, tokenInfo, hookEvents = []) {
 }
 
 function hookToolKey(name, input) {
-  return `${name ?? "unknown"}:${stableStringify(input ?? null)}`;
+  return crypto.createHash("sha256").update(JSON.stringify([name, stableStringify(input ?? null)])).digest("hex");
 }
 
 function buildToolTimingIndex(hookEvents) {
@@ -446,7 +485,7 @@ function buildToolTimingIndex(hookEvents) {
     const toolName = payload?.tool_name;
     const toolInput = payload?.tool_input;
     if (!toolName) continue;
-    const key = hookToolKey(toolName, toolInput);
+    const key = payload.tool_key ?? hookToolKey(toolName, toolInput);
 
     if (payload?.hook_event_name === "PreToolUse") {
       const queue = pending.get(key) ?? [];
@@ -542,7 +581,6 @@ async function resolveTokenDbPath(sessionId) {
       session_id: sessionId,
       db,
       candidates: QODER_LAYOUT.localDbCandidates,
-      error: error.message,
     });
     return undefined;
   }
@@ -578,7 +616,6 @@ async function queryLatestTokenInfo(sessionId) {
       session_id: sessionId,
       db,
       candidates: QODER_LAYOUT.localDbCandidates,
-      error: error.message,
     });
     return {};
   } finally {
@@ -620,7 +657,6 @@ async function queryTokenInfo(sessionId) {
       session_id: sessionId,
       db,
       candidates: QODER_LAYOUT.localDbCandidates,
-      error: error.message,
     });
     return { rows: [], latest: {} };
   } finally {
@@ -634,6 +670,9 @@ function buildSpans(config, hookInput, turn) {
   const assistantId = randomSpanId();
   const agentVersion = hookInput?.extra?.version ?? process.env.QODER_HOOK_VERSION ?? "1.5.0";
   const turnId = turn.requestId;
+  protectTurn(config.policy, turn);
+  const prompts = turn.prompt === undefined ? [] : [{ role: "user", content: turn.prompt }];
+  const replies = turn.output === undefined ? undefined : [{ role: "assistant", content: turn.output }];
   const rootAttrs = {
     "span.kind": "internal",
     "gen_ai.operation.name": "invoke_agent",
@@ -654,9 +693,9 @@ function buildSpans(config, hookInput, turn) {
     "qoder.hook_source": process.env.QODER_HOOK_SOURCE,
     "qoder.user_id": hookInput.extra?.user?.uid ?? process.env.QODER_USER_ID,
     "qoder.user_name": hookInput.extra?.user?.name ?? process.env.QODER_USER_NAME,
-    ...previewFields(turn.prompt, turn.output, config.max_chars),
-    "gen_ai.input.messages": clipValue([{ role: "user", content: turn.prompt }], config.max_chars),
-    "gen_ai.output.messages": clipValue([{ role: "assistant", content: turn.output }], config.max_chars),
+    ...previewFields(config.policy, turn.prompt, turn.output, config.max_chars),
+    "gen_ai.input.messages": clipValue(prompts.length ? prompts : undefined, config.max_chars),
+    "gen_ai.output.messages": clipValue(replies, config.max_chars),
     "gen_ai.response.finish_reasons": ["stop"],
   };
   const latestTokenInfo = turn.tokenInfo?.latest ?? turn.tokenInfo ?? {};
@@ -689,6 +728,7 @@ function buildSpans(config, hookInput, turn) {
       if (toolCall.id) toolCallToLlmSpanId.set(toolCall.id, llmId);
     }
 
+    const inputs = index === 0 ? [...prompts, ...event.inputMessages] : event.inputMessages;
     spans.push(makeSpan({
       traceId,
       spanId: llmId,
@@ -717,13 +757,8 @@ function buildSpans(config, hookInput, turn) {
         "qoder.usage.prompt_tokens": usageValues.promptTokens,
         "qoder.max_input_tokens": eventUsage.max_input_tokens,
         "qoder.llm.sequence": index + 1,
-        "gen_ai.input.messages": clipValue(
-          index === 0
-            ? [{ role: "user", content: turn.prompt }, ...event.inputMessages]
-            : event.inputMessages,
-          config.max_chars,
-        ),
-        "gen_ai.output.messages": clipValue(event.outputMessages, config.max_chars),
+        "gen_ai.input.messages": clipValue(inputs.length ? inputs : undefined, config.max_chars),
+        "gen_ai.output.messages": clipValue(event.outputMessages.length ? event.outputMessages : undefined, config.max_chars),
         "gen_ai.output.type": event.outputKind === "tool_call" ? "tool_call" : "text",
         output_kind: event.outputKind,
         ...(event.thinking ? { "gen_ai.output.thinking": clipValue(event.thinking, config.max_chars) } : {}),
@@ -823,7 +858,7 @@ function buildSpans(config, hookInput, turn) {
       "gen_ai.output.type": "text",
       output_kind: "text",
       ...(turnId ? { "qoder.request_id": turnId } : {}),
-      "gen_ai.output.messages": clipValue([{ role: "assistant", content: turn.output }], config.max_chars),
+      "gen_ai.output.messages": clipValue(replies, config.max_chars),
     },
   }));
 
@@ -848,18 +883,6 @@ function authHeader(config) {
   return `Basic ${Buffer.from(`${config.public_key ?? ""}:${config.secret_key ?? ""}`).toString("base64")}`;
 }
 
-function redactHeaders(headers = {}) {
-  const redacted = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (/^(authorization|x-token|token|api[-_]?key)$/i.test(key)) {
-      redacted[key] = "<redacted>";
-    } else {
-      redacted[key] = value;
-    }
-  }
-  return redacted;
-}
-
 async function uploadTraces(config, spans) {
   const url = config.otel_traces_url || resolveOtelUrl(config.endpoint ?? config.base_url, config.tracePath);
   const headers = { ...(config.headers ?? {}), "content-type": "application/x-protobuf" };
@@ -870,38 +893,29 @@ async function uploadTraces(config, spans) {
   const startedAt = Date.now();
   const body = encodeExportTraceServiceRequest(qoderSpansToOtlpProtobufRequest(spans));
   await appendLog("upload traces start", {
-    url,
     span_count: spans.length,
     body_bytes: body.length,
     timeout_ms: config.timeout_ms ?? 25_000,
-    headers: redactHeaders(headers),
   });
   try {
     const response = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
-    const responseBody = await response.text().catch(() => "");
+    await response.body?.cancel().catch(() => {});
     const durationMs = Date.now() - startedAt;
     if (!response.ok) {
       await appendLog("upload traces http_error", {
-        url,
         status: response.status,
         duration_ms: durationMs,
-        response_body: responseBody.slice(0, 2000),
       });
-      throw new Error(`HTTP ${response.status} ${responseBody}`);
+      throw new Error(`HTTP ${response.status}`);
     }
     await appendLog("upload traces success", {
-      url,
       status: response.status,
       duration_ms: durationMs,
-      response_body: responseBody.slice(0, 2000),
     });
-    return { status: response.status, body: responseBody, duration_ms: durationMs, body_bytes: body.length };
+    return { status: response.status, duration_ms: durationMs, body_bytes: body.length };
   } catch (error) {
     await appendLog("upload traces exception", {
-      url,
       duration_ms: Date.now() - startedAt,
-      error: error?.message ?? String(error),
-      name: error?.name,
     });
     throw error;
   } finally {
@@ -923,39 +937,30 @@ async function uploadMetrics(config, metrics) {
   const startedAt = Date.now();
   const body = encodeExportMetricsServiceRequest(qoderMetricsToOtlpProtobufRequest(metrics));
   await appendLog("upload metrics start", {
-    url,
     metric_points: metrics.length,
     metric_names: [...new Set(metrics.map((metric) => metric.name))],
     body_bytes: body.length,
     timeout_ms: config.timeout_ms ?? 25_000,
-    headers: redactHeaders(headers),
   });
   try {
     const response = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
-    const responseBody = await response.text().catch(() => "");
+    await response.body?.cancel().catch(() => {});
     const durationMs = Date.now() - startedAt;
     if (!response.ok) {
       await appendLog("upload metrics http_error", {
-        url,
         status: response.status,
         duration_ms: durationMs,
-        response_body: responseBody.slice(0, 2000),
       });
-      throw new Error(`HTTP ${response.status} ${responseBody}`);
+      throw new Error(`HTTP ${response.status}`);
     }
     await appendLog("upload metrics success", {
-      url,
       status: response.status,
       duration_ms: durationMs,
-      response_body: responseBody.slice(0, 2000),
     });
-    return { status: response.status, body: responseBody, duration_ms: durationMs, body_bytes: body.length };
+    return { status: response.status, duration_ms: durationMs, body_bytes: body.length };
   } catch (error) {
     await appendLog("upload metrics exception", {
-      url,
       duration_ms: Date.now() - startedAt,
-      error: error?.message ?? String(error),
-      name: error?.name,
     });
     throw error;
   } finally {
@@ -964,26 +969,33 @@ async function uploadMetrics(config, metrics) {
 }
 
 async function runHook() {
-  const config = resolveConfig({ cwd: PLUGIN_ROOT, configFile: QODER_GTRACE_CONFIG });
-  const hookInput = await readStdin();
-  await appendJsonl(DEBUG_JSONL, {
-    ts: Date.now() / 1000,
-    event_arg: hookInput.hook_event_name,
-    cwd: process.cwd(),
-    env: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("QODER_"))),
-    payload: hookInput,
-  }).catch(() => {});
-
-  if (hookInput.hook_event_name !== "Stop") {
-    await appendLog("non-stop hook recorded", { event: hookInput.hook_event_name });
+  const config = resolveConfig({ cwd: PLUGIN_ROOT, pluginRoot: PLUGIN_ROOT, configFile: QODER_GTRACE_CONFIG });
+  if (config.policy.invalid) await appendLog("PRIVACY_POLICY_INVALID", { field: config.policy.invalid });
+  if (!config.enabled) return;
+  const hookInput = readStdin();
+  const event = hookInput.hook_event_name;
+  if (event !== "Stop") {
+    if (["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(event)) {
+      const timestamp = (value) => typeof value === "string" && Number.isFinite(Date.parse(value))
+        ? new Date(value).toISOString() : undefined;
+      await appendJsonl(DEBUG_JSONL, {
+        payload: {
+          session_id: hookInput.session_id,
+          hook_event_name: event,
+          tool_name: hookInput.tool_name,
+          tool_key: hookToolKey(hookInput.tool_name, hookInput.tool_input),
+          extra: {
+            request_time: timestamp(hookInput.extra?.request_time),
+            response_time: timestamp(hookInput.extra?.response_time),
+          },
+        },
+      }).catch(() => {});
+    }
     return;
   }
-  if (!config.enabled) {
-    await appendLog("gtrace disabled");
-    return;
-  }
+  if (process.argv.includes("--timing-only")) return;
   if (!hookInput.transcript_path || !hookInput.session_id) {
-    await appendLog("missing transcript/session", { hookInput });
+    await appendLog("missing transcript/session");
     return;
   }
 
@@ -1025,15 +1037,23 @@ async function runHook() {
       metric_points: metrics.length,
       metric_names: [...new Set(metrics.map((metric) => metric.name))],
     });
-    const traceResponse = await uploadTraces(config, spans);
+    // Keep only a trace ID across metrics failures. Re-read the policy and
+    // rebuild metrics on retry without replaying a captured request body.
+    const receipt = claim.marker + ".trace";
+    let traceId = await fs.readFile(receipt, "utf8").catch(() => "");
+    let traceResponse = { skipped: true, reason: "already_uploaded" };
+    if (!/^[a-f0-9]{32}$/.test(traceId)) {
+      traceResponse = await uploadTraces(config, spans);
+      traceId = spans[0].trace_id;
+      await fs.writeFile(receipt, traceId, "utf8");
+    }
     const metricsResponse = await uploadMetrics(config, metrics);
     const uploadDetails = {
       session_id: hookInput.session_id,
       fingerprint,
       spans: spans.length,
       metric_points: metrics.length,
-      trace_id: spans[0]?.trace_id,
-      span_names: spans.map((span) => span.name),
+      trace_id: traceId,
       operation_names: spans.map((span) => span.attributes?.["gen_ai.operation.name"]).filter(Boolean),
       llm_spans: spans.filter((span) => span.name === "llm").length,
       trace_response: traceResponse,
@@ -1041,6 +1061,7 @@ async function runHook() {
     };
     await saveState(hookInput.session_id, { lastUploadedFingerprint: fingerprint, uploadedAt: new Date().toISOString() });
     await completeUploadMarker(claim.marker, uploadDetails);
+    await fs.rm(receipt, { force: true }).catch(() => {});
     await appendLog("uploaded qoder spans", uploadDetails);
   } catch (error) {
     await releaseUploadClaim(claim.marker);
@@ -1048,10 +1069,8 @@ async function runHook() {
   }
 }
 
-process.on("unhandledRejection", (error) => {
-  void appendLog("unhandledRejection", { error: error?.message ?? String(error), stack: error?.stack });
+process.on("unhandledRejection", () => {
+  void appendLog("unhandledRejection");
 });
 
-runHook().catch(async (error) => {
-  await appendLog("failed", { error: error?.message ?? String(error), stack: error?.stack });
-});
+runHook().catch(() => appendLog("failed"));

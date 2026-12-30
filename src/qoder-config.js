@@ -1,14 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { policyFor } from "./privacy.js";
 import { resolveQoderLayout } from "./qoder-paths.js";
 
 function readJsonIfExists(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch {
-    return undefined;
+    const value = JSON.parse(fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""));
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
   }
+  return null;
 }
 
 function parseBoolean(value) {
@@ -123,6 +126,9 @@ export function resolveConfig(options = {}) {
 
   return {
     ...merged,
+    policy: globalConfig === null || localConfig === null
+      ? { closed: true, invalid: "config" }
+      : policyFor(merged, layout.variant),
     enabled: parseBoolean(merged.enabled) ?? false,
     public_key: merged.public_key,
     secret_key: merged.secret_key,

@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+const root = path.resolve(import.meta.dirname, "..");
+const example = JSON.parse(fs.readFileSync(path.join(root, "docs/telemetry-privacy.md"), "utf8").split("```json")[1].split("```")[0]);
+const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"))).version;
+const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
+
+test("installed Global and CN hooks filter real OTLP requests and retry from source", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "qoder-test-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {
+    HOME: home, USERPROFILE: home, APPDATA: path.join(home, "appdata"),
+    XDG_CONFIG_HOME: path.join(home, "xdg"), XDG_CACHE_HOME: path.join(home, "cache"),
+    CODEX_HOME: path.join(home, "codex"), PATH: process.env.PATH, QODER_TEST: "hiddenEnv",
+  };
+  const requests = [];
+  let fail = "";
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push({ path: request.url, body: Buffer.concat(chunks).toString("latin1") });
+    response.writeHead(request.url === fail ? 503 : 200);
+    response.end("hiddenResponse");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const endpoint = "http://127.0.0.1:" + server.address().port;
+  const opts = { cwd: root, env, stdio: "pipe" };
+  const homes = [".qoder", ".qoder-cn"].map((name) => path.join(home, name));
+  for (const dir of homes) fs.mkdirSync(dir);
+
+  for (const [i, dir] of homes.entries()) {
+    const variant = i ? "cn" : "global";
+    const file = path.join(dir, "gtrace.json");
+    const installed = path.join(dir, "plugins/cache/qoder-marketplace/qoder-otel-plugin", version);
+    const config = { ...structuredClone(example), enabled: true, endpoint, captureContent: i ? "full" : "preview",
+      headers: { "X-Token": "hiddenToken" } };
+    config.privacy.agents["qoder-cn"] = { categories: { toolResults: false } };
+    write(file, config);
+    const useShell = !i && process.platform !== "win32";
+    const install = (...args) => execFileSync(useShell ? "bash" : process.execPath,
+      [useShell ? "scripts/install-local.sh" : "scripts/install-local.mjs", "--variant", variant, ...args],
+      { ...opts, env: { ...env, QODER_HOME: dir, QODER_CONFIG_ROOT: path.join(home, variant) } });
+    install("--endpoint", endpoint);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)).privacy, config.privacy);
+    const before = fs.readFileSync(file);
+    install("--no-config");
+    assert.deepEqual(fs.readFileSync(file), before);
+    const check = (target) => execFileSync(process.execPath, [path.join(installed, "src/check-privacy.js"), target], opts);
+    const sample = path.join(home, "privacy-test.json");
+    write(sample, example);
+    check(sample);
+    check(file);
+    const hooks = JSON.parse(fs.readFileSync(path.join(installed, "hooks.json")));
+    const transcript = path.join(home, variant + ".jsonl");
+    const events = [
+      ["user", "number 123456789012 and 1234567890123456"],
+      ["assistant", [{ type: "thinking", thinking: "privateThought" },
+        { type: "tool_use", name: "Skill", id: "call", input: { skill: "privateSkill", command: "command 123456789012" } }]],
+      ["user", [{ type: "tool_result", tool_use_id: "call", content: "result 123456789012", is_error: true }]],
+      ["assistant", [{ type: "text", text: "reply 123456789012" }]],
+    ];
+    const save = (rows) => fs.writeFileSync(transcript, rows.map(([type, content], n) => JSON.stringify({
+      type, message: { content }, timestamp: new Date(1700000000000 + n * 1000).toISOString(), uuid: String(n),
+    })).join("\n"));
+    save(events);
+    const hook = async (session, event = "Stop") => {
+      const command = hooks.hooks[event][0].hooks[0].command;
+      const child = spawn(command, { shell: true, cwd: installed, env, stdio: ["pipe", "ignore", "pipe"] });
+      let stderr = "";
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcript,
+        prompt: "fallback 123456789012", last_assistant_message: "fallbackReply",
+        tool_name: "Skill", tool_input: { command: "hiddenArgument" } }));
+      assert.equal((await once(child, "exit"))[0], 0);
+      assert.doesNotMatch(stderr, /hidden|private|123456789012/);
+    };
+    await hook("a", "PreToolUse");
+    requests.length = 0;
+    await Promise.all([hook("a"), hook("a")]);
+    assert.deepEqual(requests.map((r) => r.path), ["/v1/traces", "/v1/metrics"]);
+    const trace = requests[0].body;
+    assert.equal(trace.split("number [BANK_CARD] and 1234567890123456").length - 1, 3);
+    assert.doesNotMatch(trace, /number 123456789012/);
+    assert.match(trace, /reply 123456789012/);
+    assert.equal(trace.split("command 123456789012").length - 1, 2);
+    assert.equal(trace.split("result 123456789012").length - 1, i ? 0 : 2);
+    assert.match(trace, /skill:privateSkill/);
+    assert.match(requests[1].body, /gen_ai.agent.operation.count/);
+    await hook("a");
+    assert.equal(requests.length, 2);
+
+    config.privacy.agents.qoder.categories = { assistantOutput: false, toolArguments: false, toolResults: false };
+    config.max_chars = 10;
+    write(file, config);
+    fail = "/v1/traces";
+    await hook("retry");
+    assert.match(requests.at(-1).body, /number \[BA/);
+    assert.doesNotMatch(requests.at(-1).body, /number 123|private|reply |result |command /);
+    fail = "";
+    config.captureContent = "none";
+    write(file, config);
+    await hook("retry");
+    const metadataOnly = () => {
+      assert.match(requests.at(-2).body, /invoke_agent/);
+      assert.match(requests.at(-2).body, /tool:Skill/);
+      assert.match(requests.at(-1).body, /gen_ai.agent.operation.count/);
+      for (const { body } of requests.slice(-2)) assert.doesNotMatch(body, /private|hidden|fallback|number |reply |command |result |input_preview|output_preview|123456789012/);
+    };
+    metadataOnly();
+
+    fail = "/v1/metrics";
+    write(file, { ...example, enabled: true, endpoint });
+    await hook("partial");
+    fail = "";
+    write(file, config);
+    const checkpoint = requests.length;
+    await hook("partial");
+    assert.deepEqual(requests.slice(checkpoint).map((r) => r.path), ["/v1/metrics"]);
+    assert.doesNotMatch(requests.at(-1).body, /privateSkill/);
+
+    config.captureContent = "full";
+    config.privacy.agents.privateOverride = { rules: [{ id: "hiddenId", category: "hiddenCategory", pattern: "hiddenPattern", action: "mask" }] };
+    write(file, config);
+    assert.throws(() => check(file), (error) => {
+      assert.match(String(error.stderr), /privacy.agents\[0\].rules\[0\].category/);
+      assert.doesNotMatch(String(error.stderr), /hidden|private/);
+      return true;
+    });
+    await hook("bad");
+    metadataOnly();
+    assert.match(fs.readFileSync(path.join(dir, "qoder-otel-hook.log"), "utf8"), /PRIVACY_POLICY_INVALID/);
+    save([]);
+    write(file, { ...example, enabled: true, endpoint });
+    await hook("fallback");
+    assert.match(requests.at(-2).body, /fallback \[BANK_CARD\]/);
+    assert.doesNotMatch(requests.at(-2).body, /fallback 123456789012/);
+    const count = requests.length;
+    write(file, { ...example, enabled: false, endpoint });
+    await hook("off");
+    assert.equal(requests.length, count);
+    for (const file of fs.readdirSync(dir, { recursive: true })) {
+      if (!file.startsWith("qoder-otel-") || !fs.statSync(path.join(dir, file)).isFile()) continue;
+      assert.doesNotMatch(fs.readFileSync(path.join(dir, file), "utf8"), /hidden|private|123456789012|BANK_CARD/);
+    }
+    fs.writeFileSync(file, "{hiddenMalformed");
+    assert.throws(() => check(file), (error) => !String(error.stderr).includes("hiddenMalformed"));
+    assert.throws(() => install("--endpoint", endpoint), (error) => !String(error.stderr).includes("hiddenMalformed"));
+    assert.equal(fs.readFileSync(file, "utf8"), "{hiddenMalformed");
+    t.diagnostic(variant + " installed hooks, CLI fallback, transcript and retry passed");
+  }
+});

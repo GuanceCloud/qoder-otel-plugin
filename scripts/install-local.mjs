@@ -102,7 +102,14 @@ installedV2.plugins[pluginId] = [{
 }];
 writeJson(installedV2File, installedV2);
 const configFile = path.resolve(opt.configFile || path.join(qoderHome, "gtrace.json"));
-const requiredFiles = [path.join(pluginRoot, "src", "qoder-hook-wrapper.js"), path.join(pluginRoot, "hooks.json"), path.join(pluginRoot, ".qoder-plugin", "plugin.json")];
+const requiredFiles = [
+  path.join(pluginRoot, "src", "qoder-hook-wrapper.js"),
+  path.join(pluginRoot, "src", "vendor/re2js/index.js"),
+  path.join(pluginRoot, "src", "check-privacy.js"),
+  path.join(pluginRoot, "src", "privacy.js"),
+  path.join(pluginRoot, "hooks.json"),
+  path.join(pluginRoot, ".qoder-plugin", "plugin.json"),
+];
 if (process.platform === "win32") requiredFiles.push(path.join(pluginRoot, "hooks", "qoder-otel-plugin.cmd"));
 for (const file of requiredFiles) if (!fs.existsSync(file)) throw new Error(`Verification failed, missing ${file}`);
 for (const [settingsFile, installedFile] of registries) { if (readJson(settingsFile).enabledPlugins?.[pluginId] !== true || readJson(installedFile).plugins?.[pluginId]?.installPath !== pluginRoot) throw new Error(`Registry verification failed: ${settingsFile}`); }
@@ -110,7 +117,14 @@ if (!readJson(installedV2File).plugins?.[pluginId]?.some(entry => entry.installP
 // Keep runtime configuration as the final persistent installer write. On macOS,
 // plugin registration can otherwise re-apply an older in-memory auth/config state.
 if (opt.writeConfig) {
-  const config = readJson(configFile), headers = { ...(config.headers || {}), ...toMap(opt.headers) };
+  let config = {};
+  try {
+    config = JSON.parse(fs.readFileSync(configFile, "utf8").replace(/^\uFEFF/, ""));
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw new Error("Cannot safely merge existing gtrace.json");
+  }
+  const headers = { ...(config.headers || {}), ...toMap(opt.headers) };
   if (!Object.keys(headers).some(k => k.toLowerCase() === "to-headless")) headers["To-Headless"] = "true";
   if (opt.xToken) headers["X-Token"] = opt.xToken;
   const gtrace = opt.type === "gtrace";
