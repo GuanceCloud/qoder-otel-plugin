@@ -330,9 +330,8 @@ function makeSpan({ traceId, spanId, parentId, name, startNs, endNs, attributes,
 
 function previewFields(policy, input, output, maxChars) {
   const fields = {};
-  const preview = { ...policy, rules: policy.rules?.filter((rule) => rule.path) };
   for (const [key, source, category] of [["input", input, "userInput"], ["output", output, "assistantOutput"]]) {
-    const value = filterContent(preview, category, key + "_preview", source);
+    const value = filterContent(policy, category, "gen_ai." + key + ".messages.0.content", source, key + "_preview");
     if (value === undefined) continue;
     const text = toText(value);
     fields[key + "_preview"] = truncate(text, maxChars);
@@ -670,6 +669,7 @@ function buildSpans(config, hookInput, turn) {
   const assistantId = randomSpanId();
   const agentVersion = hookInput?.extra?.version ?? process.env.QODER_HOOK_VERSION ?? "1.5.0";
   const turnId = turn.requestId;
+  const previews = previewFields(config.policy, turn.prompt, turn.output, config.max_chars);
   protectTurn(config.policy, turn);
   const prompts = turn.prompt === undefined ? [] : [{ role: "user", content: turn.prompt }];
   const replies = turn.output === undefined ? undefined : [{ role: "assistant", content: turn.output }];
@@ -693,7 +693,7 @@ function buildSpans(config, hookInput, turn) {
     "qoder.hook_source": process.env.QODER_HOOK_SOURCE,
     "qoder.user_id": hookInput.extra?.user?.uid ?? process.env.QODER_USER_ID,
     "qoder.user_name": hookInput.extra?.user?.name ?? process.env.QODER_USER_NAME,
-    ...previewFields(config.policy, turn.prompt, turn.output, config.max_chars),
+    ...previews,
     "gen_ai.input.messages": clipValue(prompts.length ? prompts : undefined, config.max_chars),
     "gen_ai.output.messages": clipValue(replies, config.max_chars),
     "gen_ai.response.finish_reasons": ["stop"],
@@ -969,10 +969,11 @@ async function uploadMetrics(config, metrics) {
 }
 
 async function runHook() {
-  const config = resolveConfig({ cwd: PLUGIN_ROOT, pluginRoot: PLUGIN_ROOT, configFile: QODER_GTRACE_CONFIG });
+  const hookInput = readStdin();
+  const projectCwd = typeof hookInput.cwd === "string" && path.isAbsolute(hookInput.cwd) ? hookInput.cwd : process.cwd();
+  const config = resolveConfig({ cwd: PLUGIN_ROOT, pluginRoot: PLUGIN_ROOT, projectCwd, configFile: QODER_GTRACE_CONFIG });
   if (config.policy.invalid) await appendLog("PRIVACY_POLICY_INVALID", { field: config.policy.invalid });
   if (!config.enabled) return;
-  const hookInput = readStdin();
   const event = hookInput.hook_event_name;
   if (event !== "Stop") {
     if (["PreToolUse", "PostToolUse", "PostToolUseFailure"].includes(event)) {

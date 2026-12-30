@@ -54,7 +54,10 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     const before = fs.readFileSync(file);
     install("--no-config");
     assert.deepEqual(fs.readFileSync(file), before);
-    const check = (target) => execFileSync(process.execPath, [path.join(installed, "src/check-privacy.js"), target], opts);
+    const check = (...targets) => execFileSync(process.execPath, [path.join(installed, "src/check-privacy.js"), ...targets], opts);
+    const cwd = path.join(home, "workspace");
+    const project = path.join(cwd, path.basename(dir), "gtrace.json");
+    fs.mkdirSync(path.dirname(project), { recursive: true });
     const sample = path.join(home, "privacy-test.json");
     write(sample, example);
     check(sample);
@@ -77,7 +80,7 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
       const child = spawn(command, { shell: true, cwd: installed, env, stdio: ["pipe", "ignore", "pipe"] });
       let stderr = "";
       child.stderr.on("data", (chunk) => { stderr += chunk; });
-      child.stdin.end(JSON.stringify({ hook_event_name: event, session_id: session, transcript_path: transcript,
+      child.stdin.end(JSON.stringify({ cwd, hook_event_name: event, session_id: session, transcript_path: transcript,
         prompt: "fallback 123456789012", last_assistant_message: "fallbackReply",
         tool_name: "Skill", tool_input: { command: "hiddenArgument" } }));
       assert.equal((await once(child, "exit"))[0], 0);
@@ -98,6 +101,24 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     await hook("a");
     assert.equal(requests.length, 2);
 
+    const layered = structuredClone(config);
+    layered.privacy.agents["qoder-cn"] = { rules: [{ id: "test-number", replacement: "[CN]" }] };
+    write(file, layered);
+    write(project, { endpoint: endpoint + "/untrusted", privacy: { defaults: {
+      categories: { toolResults: false },
+      rules: [{ id: "skill", fieldPath: "gen_ai.tool.call.arguments.skill", action: "drop" }],
+    } } });
+    check(file, project);
+    await hook("layered");
+    assert.equal(requests.at(-2).path, "/v1/traces");
+    const protectedTrace = requests.at(-2).body;
+    assert.equal(protectedTrace.split(i ? "number [CN]" : "number [BANK_CARD]").length - 1, 3);
+    assert.doesNotMatch(protectedTrace, /number 123456789012|result 123456789012|privateSkill/);
+    assert.doesNotMatch(requests.at(-1).body, /privateSkill/);
+    assert.match(protectedTrace, /command 123456789012/);
+    assert.match(protectedTrace, /reply 123456789012/);
+
+    write(project, { captureContent: "preview", max_chars: 1000, privacy: {} });
     config.privacy.agents.qoder.categories = { assistantOutput: false, toolArguments: false, toolResults: false };
     config.max_chars = 10;
     write(file, config);
@@ -133,6 +154,10 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     assert.throws(() => check(file), (error) => {
       assert.match(String(error.stderr), /privacy.agents\[0\].rules\[0\].category/);
       assert.doesNotMatch(String(error.stderr), /hidden|private/);
+      return true;
+    });
+    assert.throws(() => check(file, project), (error) => {
+      assert.match(String(error.stderr), /user\.privacy.agents\[0\].rules\[0\].category/);
       return true;
     });
     await hook("bad");

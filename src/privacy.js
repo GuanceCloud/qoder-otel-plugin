@@ -126,6 +126,37 @@ export function policyFor(config, variant, check = false) {
   }
 }
 
+// Files are separate trust boundaries. Resolve ID inheritance inside each
+// file, then pass only protected values to the next file. Never concatenate
+// rule lists: a project whole-field keep could defeat a user pattern.
+export function policyForFiles(files, variant, check = false) {
+  const stages = [];
+  const flags = {};
+  let captureContent;
+  for (const [name, config] of files) {
+    const stage = policyFor(config, variant);
+    if (stage.invalid) {
+      const invalid = files.length === 1 ? stage.invalid : name + "." + stage.invalid;
+      return { closed: true, invalid, captureContent: "none" };
+    }
+    if (name === "user") captureContent = config.captureContent ?? "preview";
+    if (stage.closed) captureContent = "none";
+    if (captureContent === "full" && config.captureContent === "preview") captureContent = "preview";
+    for (const [category, enabled] of Object.entries(stage.flags)) {
+      if (!enabled) flags[category] = false;
+    }
+    // Apply the user's built-ins once. A project can add explicit rules,
+    // including opt-ins, without changing the user's credential settings.
+    if (name !== "user") stage.rules = stage.rules.filter((rule) => !rule.implicit);
+    if (name === "user" || stage.rules.length) stages.push(stage);
+  }
+  if (check && !files.some(([, config]) => config.privacy !== undefined ||
+    (files.length > 1 && config.captureContent !== undefined))) {
+    return { closed: true, invalid: "privacy", captureContent: "none" };
+  }
+  return { stages, flags, closed: captureContent === "none", captureContent: captureContent ?? "preview" };
+}
+
 const maxChars = 256_000;
 
 function render(value, rules, budget) {
@@ -182,8 +213,21 @@ const attachment = new Set(["image", "image_url", "input_image", "audio", "file"
 
 // Each source is filtered before building any derived fields. Never fall back
 // to raw text on an omitted value, exhausted budget or matcher error.
-export function filterContent(policy, category, path, value) {
+export function filterContent(policy, category, path, value, previewPath) {
   if (value == null || policy.closed || policy.flags[category] === false || !categories.includes(category)) return undefined;
+  for (const stage of policy.stages ?? [policy]) {
+    const current = { ...stage, flags: policy.flags };
+    value = filterStage(current, category, path, value);
+    if (previewPath && value !== undefined) {
+      current.rules = current.rules.filter((rule) => rule.path);
+      if (current.rules.length) value = filterStage(current, category, previewPath, value);
+    }
+    if (value === undefined) return undefined;
+  }
+  return value;
+}
+
+function filterStage(policy, category, path, value) {
   const budget = { nodes: 0, chars: 0, work: 0, output: 0 };
   const tool = category === "toolArguments" || category === "toolResults";
   function walk(item, source, segments, depth, implicit) {

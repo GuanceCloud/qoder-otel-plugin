@@ -39,16 +39,26 @@ Save this as `privacy-test.json` for either edition.
 tool results and 16-digit numbers are unchanged by this rule.
 
 From the package or installed plugin root, check the example and then the
-active file offline. This reads only the specified file and validates all
+active files offline. The checker reads only the specified files and validates all
 overrides without starting Qoder or contacting the receiver.
 
 ```sh
 node src/check-privacy.js privacy-test.json
 node src/check-privacy.js ~/.qoder-cn/gtrace.json
+node src/check-privacy.js ~/.qoder/gtrace.json /path/to/project/.qoder/gtrace.json
 ```
 
-A missing `privacy` fails the check. At runtime an absent policy uses default
-credential masking. Invalid settings in any layer disable content. Look for
+Pass the user file first and the optional project file second. Use
+`.qoder-cn` in both paths for CN. Single-file checks require `privacy`.
+Paired checks accept `privacy` or `captureContent` in either file.
+Missing files named on the command line fail validation.
+
+Each file resolves defaults, `qoder` and any CN override independently.
+Rule IDs only override within one file. Project rules see user-filtered
+values, including previews. A project cannot restore a disabled category,
+increase `max_chars` or relax the capture mode. Either file can set `none`.
+
+At runtime an absent policy uses default credential masking. Invalid settings in any layer disable content. Look for
 `PRIVACY_POLICY_INVALID` in the hook log. Indexes start at zero and agent
 keys are sorted. Verify matches separately with synthetic inputs.
 

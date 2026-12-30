@@ -6,6 +6,11 @@
 <QODER_HOME>/gtrace.json
 ```
 
+The Hook also checks `<cwd>/.qoder/gtrace.json` (Global) or
+`<cwd>/.qoder-cn/gtrace.json` (CN) for additional privacy restrictions.
+It uses the absolute working directory supplied by the Hook, falling back
+to the process directory. Workspace policies cannot redirect the receiver.
+
 Minimal configuration:
 
 ```json
