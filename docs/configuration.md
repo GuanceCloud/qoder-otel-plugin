@@ -135,3 +135,13 @@ Metrics:
 | `gen_ai.client.token.usage` | Histogram | `{token}` | `llm` span input/output token attributes |
 
 Metrics are derived from the same spans uploaded as traces. `assistant` spans do not generate metrics.
+
+## Installer downloads
+
+For both Global and CN, the Bash and PowerShell installers use the first configured source below. These environment variables affect archive downloads only.
+
+1. `QODER_OTEL_ARCHIVE_URL` specifies the exact archive URL.
+2. `OSS_ENDPOINT` selects a mirror without querying GitHub. For example, a root of `https://static.guance.com/agent_plugins` serves the latest archive at `qoder-otel-plugin/qoder-otel-plugin.tar.gz` and pinned versions at `qoder-otel-plugin/qoder-otel-plugin-vX.Y.Z.tar.gz`.
+3. GitHub Releases provides the default download when neither variable is set.
+
+`QODER_OTEL_RELEASE_ASSET_NAME` overrides the filename on the mirror or GitHub. A failed mirror download stops installation without switching to GitHub.

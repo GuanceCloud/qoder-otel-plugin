@@ -76,6 +76,7 @@ Environment:
   QODER_OTEL_VERSION             Release version. Default: latest
   QODER_OTEL_RELEASE_ASSET_NAME  Release asset name. Default: qoder-otel-plugin.tar.gz
   QODER_OTEL_RELEASE_API_URL     Override latest-release API endpoint
+  OSS_ENDPOINT                   Mirror root containing qoder-otel-plugin/
   QODER_OTEL_ARCHIVE_URL         Full release tar.gz URL override
   QODER_OTEL_NODE                Node.js executable path when node is not in PATH
   QODER_OTEL_TYPE                Config preset. Values: gtrace, otlp
@@ -160,11 +161,17 @@ need curl
 need tar
 need gzip
 
+RESOLVED_REF="$REF"
 if [[ -z "$ARCHIVE_URL" ]]; then
-  RESOLVED_REF="$(resolve_release_ref "$REF")"
-  ARCHIVE_URL="$(release_archive_url "$RESOLVED_REF")"
-else
-  RESOLVED_REF="$REF"
+  if [[ -n "${OSS_ENDPOINT:-}" ]]; then
+    if [[ "$REF" != latest && -z "${QODER_OTEL_RELEASE_ASSET_NAME:-}" ]]; then
+      RELEASE_ASSET_NAME="qoder-otel-plugin-v${REF#v}.tar.gz"
+    fi
+    ARCHIVE_URL="${OSS_ENDPOINT%/}/qoder-otel-plugin/$RELEASE_ASSET_NAME"
+  else
+    RESOLVED_REF="$(resolve_release_ref "$REF")"
+    ARCHIVE_URL="$(release_archive_url "$RESOLVED_REF")"
+  fi
 fi
 
 NODE_BIN="$(resolve_node)"

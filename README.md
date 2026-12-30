@@ -76,6 +76,8 @@ The installer also supports direct in-memory execution and repeatable tags:
   -Tag @('agent_id=<agent-id>', 'agent_name=<agent-name>')
 ```
 
+To download archives from a mirror, set `OSS_ENDPOINT` to the mirror root (for example, `https://static.guance.com/agent_plugins`) before running the Bash or PowerShell installer. See [archive selection](docs/configuration.md#installer-downloads).
+
 ## Development Install
 
 From a local source checkout:
