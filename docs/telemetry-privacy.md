@@ -1,7 +1,6 @@
 # Telemetry privacy
 
-Available in this source tree and packages built from it. The published
-v0.2.1 package lacks this feature. Merge the example into the active
+Available since v0.2.2. Merge the example into the active
 `gtrace.json`, keeping the existing endpoint, credentials and `enabled` setting.
 
 | Edition | Default file | Agent overrides in that file |
