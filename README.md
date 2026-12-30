@@ -13,7 +13,7 @@ It reads Qoder hook input and transcript files, enriches them with local Qoder S
 - Emits metrics following `gtrace-ai-semantic-conventions`: `gen_ai.workflow.duration`, `gen_ai.agent.operation.count`, `gen_ai.agent.operation.duration`, and `gen_ai.client.token.usage`.
 - Uses Qoder hook timestamps for tool duration when available.
 - Adds duplicate-upload protection for repeated `Stop` hook executions.
-- Uses only built-in Node.js modules at runtime.
+- Bundles RE2JS for offline privacy checks and filtering. No npm install is required.
 
 ## Requirements
 
@@ -122,12 +122,13 @@ Runtime config lives at:
 <QODER_HOME>/gtrace.json
 ```
 
-See [docs/configuration.md](docs/configuration.md) and [config/gtrace.example.json](config/gtrace.example.json).
+Project rules can further restrict the user policy. See [Telemetry privacy](docs/telemetry-privacy.md), [docs/configuration.md](docs/configuration.md) and [config/gtrace.example.json](config/gtrace.example.json).
 
 ## Verify
 
 ```bash
 npm run check
+node --test tests/privacy*.test.mjs
 ```
 
 After running a Qoder turn, inspect:
@@ -136,7 +137,7 @@ After running a Qoder turn, inspect:
 tail -n 20 ~/.qoder-cn/qoder-otel-hook.log
 ```
 
-Useful upload log messages include `prepared qoder spans`, `upload traces start`, `upload traces success`, `upload traces http_error`, `upload traces exception`, `upload metrics start`, `upload metrics success`, `upload metrics http_error`, and `upload metrics exception`. Authentication headers are redacted.
+Useful upload log messages include `prepared qoder spans`, `upload traces start`, `upload traces success`, `upload traces http_error`, `upload traces exception`, `upload metrics start`, `upload metrics success`, `upload metrics http_error`, and `upload metrics exception`. Request headers and response bodies are omitted.
 
 Use `--no-config` when you only want to refresh plugin files and keep the existing config:
 

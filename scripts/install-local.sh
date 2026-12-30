@@ -479,6 +479,9 @@ function readJson(file) {
 }
 
 const requiredFiles = [
+  path.join(pluginRoot, "src", "privacy.js"),
+  path.join(pluginRoot, "src", "check-privacy.js"),
+  path.join(pluginRoot, "src", "vendor/re2js/index.js"),
   path.join(pluginRoot, "src", "qoder-hook-wrapper.js"),
   path.join(pluginRoot, "hooks.json"),
   path.join(pluginRoot, ".qoder-plugin", "plugin.json"),
@@ -554,8 +557,11 @@ const headersArgs = sep >= 0 ? rest.slice(0, sep) : rest;
 const tagArgs = sep >= 0 ? rest.slice(sep + 1) : [];
 let current = {};
 try {
-  current = JSON.parse(fs.readFileSync(configFile, "utf8"));
-} catch {}
+  current = JSON.parse(fs.readFileSync(configFile, "utf8").replace(/^\uFEFF/, ""));
+  if (!current || typeof current !== "object" || Array.isArray(current)) throw new Error();
+} catch (error) {
+  if (error.code !== "ENOENT") throw new Error("Cannot safely merge existing gtrace.json");
+}
 const headers = { ...(current.headers || {}) };
 if (!Object.keys(headers).some((key) => key.toLowerCase() === "to-headless")) {
   headers["To-Headless"] = "true";

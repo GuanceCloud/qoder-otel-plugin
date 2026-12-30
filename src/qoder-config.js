@@ -1,14 +1,17 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { policyForFiles } from "./privacy.js";
 import { resolveQoderLayout } from "./qoder-paths.js";
 
-function readJsonIfExists(file) {
+export function readJsonIfExists(file) {
   try {
-    return JSON.parse(fs.readFileSync(file, "utf-8"));
-  } catch {
-    return undefined;
+    const value = JSON.parse(fs.readFileSync(file, "utf-8").replace(/^\uFEFF/, ""));
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
   }
+  return null;
 }
 
 function parseBoolean(value) {
@@ -104,14 +107,32 @@ export function resolveConfig(options = {}) {
   const home = options.home ?? process.env.HOME ?? os.homedir();
   const cwd = options.cwd ?? process.cwd();
   const layout = resolveQoderLayout({ home, cwd, env: process.env, qoderHome: options.qoderHome, configRoot: options.configRoot, pluginRoot: options.pluginRoot, variant: options.variant });
-  const globalConfig = readJsonIfExists(options.configFile ?? layout.globalConfigFile);
-  const localConfig = readJsonIfExists(path.join(cwd, layout.localConfigDirName, "gtrace.json"));
+  const userFile = path.resolve(options.configFile ?? layout.globalConfigFile);
+  const localFile = path.resolve(cwd, layout.localConfigDirName, "gtrace.json");
+  const globalConfig = readJsonIfExists(userFile);
+  const localConfig = localFile === userFile ? undefined : readJsonIfExists(localFile);
+  const files = [["user", globalConfig === undefined ? {} : globalConfig]];
+  if (localConfig !== undefined) files.push(["project", localConfig]);
+  // The hook historically uses its plugin root for local transport settings.
+  // Never let a new workspace policy redirect exports or supply credentials.
+  if (options.projectCwd) {
+    const projectFile = path.resolve(options.projectCwd, layout.localConfigDirName, "gtrace.json");
+    if (projectFile !== userFile && projectFile !== localFile) {
+      const project = readJsonIfExists(projectFile);
+      if (project !== undefined) files.push(["project", project]);
+    }
+  }
+  const policy = policyForFiles(files, layout.variant);
+  const limits = [parseInteger(globalConfig?.max_chars) ?? 20_000];
+  for (const [, config] of files.slice(1)) {
+    const limit = parseInteger(config?.max_chars);
+    if (limit !== undefined) limits.push(limit);
+  }
   const merged = {
     enabled: false,
     endpoint: undefined,
     tracePath: "v1/traces",
     metricsPath: "v1/metrics",
-    max_chars: 20_000,
     debug: false,
     fail_on_error: false,
     ...globalConfig,
@@ -123,6 +144,8 @@ export function resolveConfig(options = {}) {
 
   return {
     ...merged,
+    policy,
+    captureContent: policy.captureContent,
     enabled: parseBoolean(merged.enabled) ?? false,
     public_key: merged.public_key,
     secret_key: merged.secret_key,
@@ -149,7 +172,7 @@ export function resolveConfig(options = {}) {
       ...(configuredResourceAttributes ?? {}),
     },
     timeout_ms: parseInteger(merged.timeout_ms) ?? 25_000,
-    max_chars: parseInteger(merged.max_chars) ?? 20_000,
+    max_chars: Math.max(0, Math.min(...limits)),
     debug: parseBoolean(merged.debug) ?? false,
     fail_on_error: parseBoolean(merged.fail_on_error) ?? false,
     hook_log_file: merged.hook_log_file ?? layout.hookLogFile,

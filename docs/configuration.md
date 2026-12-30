@@ -6,6 +6,11 @@
 <QODER_HOME>/gtrace.json
 ```
 
+The Hook also checks `<cwd>/.qoder/gtrace.json` (Global) or
+`<cwd>/.qoder-cn/gtrace.json` (CN) for additional privacy restrictions.
+It uses the absolute working directory supplied by the Hook, falling back
+to the process directory. Workspace policies cannot redirect the receiver.
+
 Minimal configuration:
 
 ```json
@@ -30,6 +35,8 @@ Common fields:
 | `headers` | Extra HTTP headers, for example `X-Token`. `To-Headless: "true"` is added by default. |
 | `public_key` / `secret_key` | Optional Basic auth credentials. |
 | `resourceAttributes` | Extra OTLP resource attributes. |
+| `captureContent` | `preview` (default), `full` or `none`. |
+| `privacy` | [Content categories, rules and offline validation](telemetry-privacy.md). |
 | `max_chars` | Maximum size for captured input/output fields. Default `20000`. |
 | `timeout_ms` | HTTP upload timeout. Default `25000`. |
 | `debug` | Enables extra hook logs when supported. |
@@ -40,7 +47,7 @@ Local state and logs:
 | Path | Purpose |
 | --- | --- |
 | `<QODER_HOME>/qoder-otel-hook.log` | Upload and parsing diagnostics. |
-| `<QODER_HOME>/qoder-otel-native-hook-events.jsonl` | Raw Qoder hook events captured by the plugin. |
+| `<QODER_HOME>/qoder-otel-native-hook-events.jsonl` | Tool timing, session and correlation hashes only. |
 | `<QODER_HOME>/qoder-otel-state/` | Duplicate-upload guards. |
 
 Path layout by variant:
@@ -64,18 +71,20 @@ Important upload log messages in `qoder-otel-hook.log`:
 | Message | Meaning |
 | --- | --- |
 | `prepared qoder spans` | Transcript, token rows, hook events, and span counts before upload. |
-| `upload traces start` | Target URL, body size, timeout, and redacted headers before HTTP upload. |
-| `upload traces success` | HTTP status, duration, and short response body after successful upload. |
-| `upload traces http_error` | Non-2xx HTTP response with status and short response body. |
+| `upload traces start` | Body size and timeout before HTTP upload. |
+| `upload traces success` | HTTP status and duration after successful upload. |
+| `upload traces http_error` | Non-2xx HTTP response with status. |
 | `upload traces exception` | Network, timeout, or encoding exception. |
-| `upload metrics start` | Target URL, metric point count, metric names, body size, timeout, and redacted headers before HTTP upload. |
-| `upload metrics success` | HTTP status, duration, and short response body after successful metrics upload. |
-| `upload metrics http_error` | Non-2xx metrics HTTP response with status and short response body. |
+| `upload metrics start` | Metric point count, metric names, body size and timeout before HTTP upload. |
+| `upload metrics success` | HTTP status and duration after successful metrics upload. |
+| `upload metrics http_error` | Non-2xx metrics HTTP response with status. |
 | `upload metrics exception` | Metrics network, timeout, or encoding exception. |
-| `uploaded qoder spans` | Final trace id, span names, operation names, and upload response. |
+| `uploaded qoder spans` | Final trace ID, operation names and upload statistics. |
 | `skipped duplicate upload` | Same transcript fingerprint was already uploaded. |
 
-Sensitive headers such as `Authorization` and `X-Token` are redacted in logs.
+Logs omit request headers, endpoint URLs and response bodies.
+If only metrics fail, a repeated Stop retries metrics using the current
+policy. The upload receipt stores the trace ID without the request body.
 
 Default paths follow native OTLP HTTP conventions:
 
