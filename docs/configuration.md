@@ -6,6 +6,11 @@
 <QODER_HOME>/gtrace.json
 ```
 
+The Hook also checks `<cwd>/.qoder/gtrace.json` (Global) or
+`<cwd>/.qoder-cn/gtrace.json` (CN) for additional privacy restrictions.
+It uses the absolute working directory supplied by the Hook, falling back
+to the process directory. Workspace policies cannot redirect the receiver.
+
 Minimal configuration:
 
 ```json
@@ -30,6 +35,8 @@ Common fields:
 | `headers` | Extra HTTP headers, for example `X-Token`. `To-Headless: "true"` is added by default. |
 | `public_key` / `secret_key` | Optional Basic auth credentials. |
 | `resourceAttributes` | Extra OTLP resource attributes. |
+| `captureContent` | `preview` (default), `full` or `none`. |
+| `privacy` | [Content categories, rules and offline validation](telemetry-privacy.md). |
 | `max_chars` | Maximum size for captured input/output fields. Default `20000`. |
 | `timeout_ms` | HTTP upload timeout. Default `25000`. |
 | `debug` | Enables extra hook logs when supported. |
@@ -40,7 +47,7 @@ Local state and logs:
 | Path | Purpose |
 | --- | --- |
 | `<QODER_HOME>/qoder-otel-hook.log` | Upload and parsing diagnostics. |
-| `<QODER_HOME>/qoder-otel-native-hook-events.jsonl` | Raw Qoder hook events captured by the plugin. |
+| `<QODER_HOME>/qoder-otel-native-hook-events.jsonl` | Tool timing, session and correlation hashes only. |
 | `<QODER_HOME>/qoder-otel-state/` | Duplicate-upload guards. |
 
 Path layout by variant:
@@ -64,18 +71,20 @@ Important upload log messages in `qoder-otel-hook.log`:
 | Message | Meaning |
 | --- | --- |
 | `prepared qoder spans` | Transcript, token rows, hook events, and span counts before upload. |
-| `upload traces start` | Target URL, body size, timeout, and redacted headers before HTTP upload. |
-| `upload traces success` | HTTP status, duration, and short response body after successful upload. |
-| `upload traces http_error` | Non-2xx HTTP response with status and short response body. |
+| `upload traces start` | Body size and timeout before HTTP upload. |
+| `upload traces success` | HTTP status and duration after successful upload. |
+| `upload traces http_error` | Non-2xx HTTP response with status. |
 | `upload traces exception` | Network, timeout, or encoding exception. |
-| `upload metrics start` | Target URL, metric point count, metric names, body size, timeout, and redacted headers before HTTP upload. |
-| `upload metrics success` | HTTP status, duration, and short response body after successful metrics upload. |
-| `upload metrics http_error` | Non-2xx metrics HTTP response with status and short response body. |
+| `upload metrics start` | Metric point count, metric names, body size and timeout before HTTP upload. |
+| `upload metrics success` | HTTP status and duration after successful metrics upload. |
+| `upload metrics http_error` | Non-2xx metrics HTTP response with status. |
 | `upload metrics exception` | Metrics network, timeout, or encoding exception. |
-| `uploaded qoder spans` | Final trace id, span names, operation names, and upload response. |
+| `uploaded qoder spans` | Final trace ID, operation names and upload statistics. |
 | `skipped duplicate upload` | Same transcript fingerprint was already uploaded. |
 
-Sensitive headers such as `Authorization` and `X-Token` are redacted in logs.
+Logs omit request headers, endpoint URLs and response bodies.
+If only metrics fail, a repeated Stop retries metrics using the current
+policy. The upload receipt stores the trace ID without the request body.
 
 Default paths follow native OTLP HTTP conventions:
 
@@ -107,14 +116,25 @@ Data identity:
 | `gen_ai.turn.id` / `turn_id` | Qoder `request_id`, treated as turn id. |
 | `qoder.request_id` | Compatibility copy of the same turn id. |
 
-LLM token fields:
+## CLI transcript usage
+
+For each block of consecutive assistant events, the plugin uses the last
+`message.usage` snapshot with a numeric input or output count. Repeated
+snapshots describe the same call. If there is no usable snapshot, the
+plugin falls back to the corresponding SQLite row when available.
+Qoder CLI 1.1.48 includes cache reads in `input_tokens`.
 
 | Attribute | Meaning |
 | --- | --- |
-| `gen_ai.usage.input_tokens` | Per-call input tokens reported by Qoder `prompt_tokens`. This is the real input size for that LLM request. |
-| `gen_ai.usage.cache_read.input_tokens` | Per-call cached input tokens reported by Qoder. This is a subset of `prompt_tokens`, not a value to subtract from input tokens. |
-| `gen_ai.usage.output_tokens` | Per-call completion tokens. |
-| `qoder.usage.prompt_tokens` | Raw Qoder `prompt_tokens`, the full prompt/context size for that LLM request. |
+| `gen_ai.usage.input_tokens` | Full input count from `input_tokens` or `prompt_tokens`. |
+| `gen_ai.usage.cache_read.input_tokens` | Cached subset of the input from `cache_read_input_tokens` or `cached_tokens`. |
+| `gen_ai.usage.output_tokens` | Output count from `output_tokens` or `completion_tokens`. |
+| `qoder.usage.prompt_tokens` | Compatibility copy of the full input count. |
+
+The `invoke_agent` span sums each reported token field across LLM calls.
+Missing counts stay absent and explicit zeros are preserved on spans.
+Only positive input and output counts on `llm` spans produce token metrics.
+Token counts remain available when `captureContent` is `none`.
 
 Metrics:
 
@@ -127,6 +147,12 @@ Metrics:
 
 Metrics are derived from the same spans uploaded as traces. `assistant` spans do not generate metrics.
 
-## CLI transcript usage
+## Installer downloads
 
-Assistant `message.usage` snapshots are the primary per-call token source when present. SQLite token metadata remains the fallback for older transcripts. Qoder CLI 1.1.48 normalizes OpenAI prompt tokens to `input_tokens`, which already includes cache reads; cache tokens are not added again. Repeated snapshots within one assistant block use the last snapshot. Root spans summarize LLM usage; token metrics are emitted only from LLM spans. Missing usage remains absent.
+For both Global and CN, the Bash and PowerShell installers use the first configured source below. These environment variables affect archive downloads only.
+
+1. `QODER_OTEL_ARCHIVE_URL` specifies the exact archive URL.
+2. `OSS_ENDPOINT` selects a mirror without querying GitHub. For example, a root of `https://static.guance.com/agent_plugins` serves the latest archive at `qoder-otel-plugin/qoder-otel-plugin.tar.gz` and pinned versions at `qoder-otel-plugin/qoder-otel-plugin-vX.Y.Z.tar.gz`.
+3. GitHub Releases provides the default download when neither variable is set.
+
+`QODER_OTEL_RELEASE_ASSET_NAME` overrides the filename on the mirror or GitHub. A failed mirror download stops installation without switching to GitHub.

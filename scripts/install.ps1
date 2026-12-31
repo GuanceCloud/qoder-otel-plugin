@@ -18,7 +18,18 @@ $ErrorActionPreference = 'Stop'
 $repo = if ($env:QODER_OTEL_REPO) { $env:QODER_OTEL_REPO } else { 'GuanceCloud/qoder-otel-plugin' }
 $asset = if ($env:QODER_OTEL_RELEASE_ASSET_NAME) { $env:QODER_OTEL_RELEASE_ASSET_NAME } else { 'qoder-otel-plugin.tar.gz' }
 if ($Version -ne 'latest' -and -not $Version.StartsWith('v')) { $Version = "v$Version" }
-$url = if ($env:QODER_OTEL_ARCHIVE_URL) { $env:QODER_OTEL_ARCHIVE_URL } elseif ($Version -eq 'latest') { "https://github.com/$repo/releases/latest/download/$asset" } else { "https://github.com/$repo/releases/download/$Version/$asset" }
+$url = if ($env:QODER_OTEL_ARCHIVE_URL) {
+  $env:QODER_OTEL_ARCHIVE_URL
+} elseif (-not [string]::IsNullOrWhiteSpace($env:OSS_ENDPOINT)) {
+  if ($Version -ne 'latest' -and -not $env:QODER_OTEL_RELEASE_ASSET_NAME) {
+    $asset = "qoder-otel-plugin-$Version.tar.gz"
+  }
+  "$($env:OSS_ENDPOINT.TrimEnd('/'))/qoder-otel-plugin/$asset"
+} elseif ($Version -eq 'latest') {
+  "https://github.com/$repo/releases/latest/download/$asset"
+} else {
+  "https://github.com/$repo/releases/download/$Version/$asset"
+}
 $temp = Join-Path ([IO.Path]::GetTempPath()) ("qoder-otel-" + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($temp) | Out-Null
 try {
