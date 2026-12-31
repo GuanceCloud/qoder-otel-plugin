@@ -1,9 +1,9 @@
 import * as crypto from "node:crypto";
+import { realpathSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
-import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -80,11 +80,11 @@ function numberValue(value) {
 }
 
 function perCallUsage(usage = {}) {
-  const promptTokens = numberValue(usage.prompt_tokens);
-  const cachedTokens = numberValue(usage.cached_tokens) ?? 0;
+  const promptTokens = numberValue(usage.input_tokens) ?? numberValue(usage.prompt_tokens);
+  const cachedTokens = numberValue(usage.cache_read_input_tokens) ?? numberValue(usage.cached_tokens);
   return {
     inputTokens: promptTokens,
-    outputTokens: numberValue(usage.completion_tokens),
+    outputTokens: numberValue(usage.output_tokens) ?? numberValue(usage.completion_tokens),
     cachedTokens,
     promptTokens,
   };
@@ -406,7 +406,21 @@ function collectLlmEvents(events, tokenRows = []) {
       .filter(Boolean)
       .join("\n");
     const toolCalls = parts.filter((part) => part.type === "tool_call");
+    // Repeated chunks carry snapshots of the same request.
+    const usageEvent = current.findLast((event) => {
+      const usage = event.message?.usage;
+      if (!usage) return false;
+      const { inputTokens, outputTokens } = perCallUsage(usage);
+      return inputTokens !== undefined || outputTokens !== undefined;
+    });
+    const transcriptTokenInfo = usageEvent ? {
+      usage: usageEvent.message.usage,
+      model: typeof usageEvent.message.model === "string" ? { model_key: usageEvent.message.model } : undefined,
+      requestId: usageEvent.message.usage.request_id,
+      credits: extractCredits(usageEvent.message.usage),
+    } : undefined;
     blocks.push({
+      tokenInfo: transcriptTokenInfo ?? tokenRows[blocks.length],
       startNs,
       endNs,
       text,
@@ -436,10 +450,7 @@ function collectLlmEvents(events, tokenRows = []) {
   }
   flush();
 
-  return blocks.map((block, index) => ({
-    ...block,
-    tokenInfo: tokenRows[index],
-  }));
+  return blocks;
 }
 
 function parseTurn(events, hookInput, tokenInfo, hookEvents = []) {
@@ -585,12 +596,18 @@ async function resolveTokenDbPath(sessionId) {
   }
 }
 
+async function openTokenDatabase(db) {
+  // CLI transcripts also work on Node versions where SQLite is still opt-in.
+  const { DatabaseSync } = await import("node:sqlite");
+  return new DatabaseSync(db, { readOnly: true });
+}
+
 async function queryLatestTokenInfo(sessionId) {
   const db = await resolveTokenDbPath(sessionId);
   if (!db) return {};
   let database;
   try {
-    database = new DatabaseSync(db, { readOnly: true });
+    database = await openTokenDatabase(db);
     const row = database.prepare(`
       select request_id, token_info, model_info, extra, gmt_create
       from chat_message
@@ -627,7 +644,7 @@ async function queryTokenInfo(sessionId) {
   if (!db) return { rows: [], latest: {} };
   let database;
   try {
-    database = new DatabaseSync(db, { readOnly: true });
+    database = await openTokenDatabase(db);
     const rows = database.prepare(`
       select request_id, token_info, model_info, extra, gmt_create
       from chat_message
@@ -721,6 +738,15 @@ function buildSpans(config, hookInput, turn) {
     const tokenInfo = event.tokenInfo ?? {};
     const eventUsage = tokenInfo.usage ?? {};
     const usageValues = perCallUsage(eventUsage);
+    const tokenAttrs = {
+      "gen_ai.usage.input_tokens": usageValues.inputTokens,
+      "gen_ai.usage.output_tokens": usageValues.outputTokens,
+      "gen_ai.usage.cache_read.input_tokens": usageValues.cachedTokens,
+    };
+    // Only reported counts contribute to the root. Metrics use the LLM spans.
+    for (const [field, value] of Object.entries(tokenAttrs)) {
+      if (value !== undefined) rootAttrs[field] = (rootAttrs[field] ?? 0) + value;
+    }
     const eventModel = tokenInfo.model ?? model;
     const eventCredits = tokenInfo.credits;
     const llmId = randomSpanId();
@@ -749,13 +775,11 @@ function buildSpans(config, hookInput, turn) {
         status: "ok",
         "gen_ai.request.model": eventModel.model_key,
         "gen_ai.response.model": eventModel.model_key,
-        "gen_ai.usage.input_tokens": usageValues.inputTokens,
-        "gen_ai.usage.output_tokens": usageValues.outputTokens,
-        "gen_ai.usage.cache_read.input_tokens": usageValues.cachedTokens,
+        ...tokenAttrs,
         ...(eventCredits !== undefined ? { "gen_ai.usage.credits": eventCredits } : {}),
         ...(turnId ? { "qoder.request_id": turnId } : {}),
         "qoder.usage.prompt_tokens": usageValues.promptTokens,
-        "qoder.max_input_tokens": eventUsage.max_input_tokens,
+        "qoder.max_input_tokens": numberValue(eventUsage.max_input_tokens),
         "qoder.llm.sequence": index + 1,
         "gen_ai.input.messages": clipValue(inputs.length ? inputs : undefined, config.max_chars),
         "gen_ai.output.messages": clipValue(event.outputMessages.length ? event.outputMessages : undefined, config.max_chars),
@@ -1070,8 +1094,23 @@ async function runHook() {
   }
 }
 
-process.on("unhandledRejection", () => {
-  void appendLog("unhandledRejection");
-});
+export { collectLlmEvents, perCallUsage, parseTurn, buildSpans };
 
-runHook().catch(() => appendLog("failed"));
+function isHookEntryPoint() {
+  if (import.meta.main !== undefined) return import.meta.main;
+  // Earlier Node 22 releases resolve symlinks in the module path but leave argv unchanged.
+  if (!process.argv[1]) return false;
+  if (path.resolve(process.argv[1]) === import.meta.filename) return true;
+  try {
+    return realpathSync(process.argv[1]) === import.meta.filename;
+  } catch {
+    return false;
+  }
+}
+
+if (isHookEntryPoint()) {
+  process.on("unhandledRejection", () => {
+    void appendLog("unhandledRejection");
+  });
+  runHook().catch(() => appendLog("failed"));
+}

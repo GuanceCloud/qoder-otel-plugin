@@ -2,7 +2,7 @@
 
 `qoder-otel-plugin` exports Qoder agent execution data as OpenTelemetry traces.
 
-It reads Qoder hook input and transcript files, enriches them with local Qoder SQLite token metadata, reconstructs agent turns, and uploads OTLP protobuf traces to a configured receiver.
+It reconstructs agent turns from Qoder hooks and transcripts, then sends OTLP protobuf traces and metrics to a configured receiver. CLI token usage works without a local SQLite database.
 
 ## Capabilities
 
@@ -14,6 +14,10 @@ It reads Qoder hook input and transcript files, enriches them with local Qoder S
 - Uses Qoder hook timestamps for tool duration when available.
 - Adds duplicate-upload protection for repeated `Stop` hook executions.
 - Bundles RE2JS for offline privacy checks and filtering. No npm install is required.
+
+## CLI transcript usage
+
+The plugin uses the last valid assistant `message.usage` snapshot in each LLM call. For older transcripts, it falls back to the corresponding SQLite row when available. Qoder CLI 1.1.48 includes cache reads in `input_tokens`, so the plugin counts them once. Root spans summarize reported usage. Only LLM spans contribute [token metrics](docs/configuration.md#cli-transcript-usage).
 
 ## Requirements
 

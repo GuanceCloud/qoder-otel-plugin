@@ -6,11 +6,29 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { decodeExportMetricsServiceRequest, decodeExportTraceServiceRequest } from "../src/proto.js";
 
 const root = path.resolve(import.meta.dirname, "..");
 const example = JSON.parse(fs.readFileSync(path.join(root, "docs/telemetry-privacy.md"), "utf8").split("```json")[1].split("```")[0]);
 const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"))).version;
 const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value));
+
+function verifyUsage(trace, metrics) {
+  const spans = decodeExportTraceServiceRequest(Buffer.from(trace, "latin1")).resourceSpans[0].scopeSpans[0].spans;
+  const usage = spans.filter((span) => ["invoke_agent", "llm", "assistant"].includes(span.name)).map((span) => {
+    const count = (field) => span.attributes.find((a) => a.key === "gen_ai.usage." + field)?.value.intValue;
+    return [span.name, count("input_tokens"), count("output_tokens"), count("cache_read.input_tokens")];
+  });
+  assert.deepEqual(usage, [
+    ["invoke_agent", "34", "12", "10"], ["llm", "11", "5", "4"], ["llm", "23", "7", "6"],
+    ["assistant", undefined, undefined, undefined],
+  ]);
+  const batch = decodeExportMetricsServiceRequest(Buffer.from(metrics, "latin1")).resourceMetrics[0].scopeMetrics[0];
+  const tokens = batch.metrics.find((m) => m.name === "gen_ai.client.token.usage");
+  assert.deepEqual(tokens.histogram.dataPoints.map((point) => [
+    point.attributes.find((a) => a.key === "gen_ai.token.type").value.stringValue, point.sum,
+  ]), [["input", 11], ["output", 5], ["input", 23], ["output", 7]]);
+}
 
 test("installed Global and CN hooks filter real OTLP requests and retry from source", async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "qoder-test-"));
@@ -54,6 +72,24 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     const before = fs.readFileSync(file);
     install("--no-config");
     assert.deepEqual(fs.readFileSync(file), before);
+    // Importing the installed helpers must leave the host process and stdin alone.
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      const listeners = process.listeners("unhandledRejection");
+      await import("./src/qoder-hook-wrapper.js");
+      assert.deepEqual(process.listeners("unhandledRejection"), listeners);
+      assert.equal(fs.readFileSync(0, "utf8"), "unused");
+    `], { ...opts, cwd: installed, input: "unused" });
+    const log = path.join(dir, "qoder-otel-hook.log");
+    assert.equal(fs.existsSync(log), false);
+    const wrapper = path.join(installed, "src/qoder-hook-wrapper.js");
+    const entry = process.platform === "win32" ? wrapper : path.join(home, variant + " hook.js");
+    if (entry !== wrapper) fs.symlinkSync(wrapper, entry);
+    execFileSync(process.execPath, [entry], { ...opts, cwd: installed, input: "{hiddenMalformed" });
+    const failure = JSON.parse(fs.readFileSync(log, "utf8"));
+    assert.equal(failure.message, "failed");
+    assert.deepEqual(Object.keys(failure).sort(), ["message", "ts"]);
     const check = (...targets) => execFileSync(process.execPath, [path.join(installed, "src/check-privacy.js"), ...targets], opts);
     const cwd = path.join(home, "workspace");
     const project = path.join(cwd, path.basename(dir), "gtrace.json");
@@ -67,12 +103,14 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     const events = [
       ["user", "number 123456789012 and 1234567890123456"],
       ["assistant", [{ type: "thinking", thinking: "privateThought" },
-        { type: "tool_use", name: "Skill", id: "call", input: { skill: "privateSkill", command: "command 123456789012" } }]],
+        { type: "tool_use", name: "Skill", id: "call", input: { skill: "privateSkill", command: "command 123456789012" } }],
+        { input_tokens: 11, output_tokens: 5, cache_read_input_tokens: 4 }],
       ["user", [{ type: "tool_result", tool_use_id: "call", content: "result 123456789012", is_error: true }]],
-      ["assistant", [{ type: "text", text: "reply 123456789012" }]],
+      ["assistant", [{ type: "text", text: "reply 123456789012" }],
+        { input_tokens: 23, output_tokens: 7, cache_read_input_tokens: 6 }],
     ];
-    const save = (rows) => fs.writeFileSync(transcript, rows.map(([type, content], n) => JSON.stringify({
-      type, message: { content }, timestamp: new Date(1700000000000 + n * 1000).toISOString(), uuid: String(n),
+    const save = (rows) => fs.writeFileSync(transcript, rows.map(([type, content, usage], n) => JSON.stringify({
+      type, message: { content, usage }, timestamp: new Date(1700000000000 + n * 1000).toISOString(), uuid: String(n),
     })).join("\n"));
     save(events);
     const hook = async (session, event = "Stop") => {
@@ -91,6 +129,7 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     await Promise.all([hook("a"), hook("a")]);
     assert.deepEqual(requests.map((r) => r.path), ["/v1/traces", "/v1/metrics"]);
     const trace = requests[0].body;
+    verifyUsage(trace, requests[1].body);
     assert.equal(trace.split("number [BANK_CARD] and 1234567890123456").length - 1, 3);
     assert.doesNotMatch(trace, /number 123456789012/);
     assert.match(trace, /reply 123456789012/);
@@ -131,6 +170,7 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     write(file, config);
     await hook("retry");
     const metadataOnly = () => {
+      verifyUsage(requests.at(-2).body, requests.at(-1).body);
       assert.match(requests.at(-2).body, /invoke_agent/);
       assert.match(requests.at(-2).body, /tool:Skill/);
       assert.match(requests.at(-1).body, /gen_ai.agent.operation.count/);
@@ -146,6 +186,7 @@ test("installed Global and CN hooks filter real OTLP requests and retry from sou
     const checkpoint = requests.length;
     await hook("partial");
     assert.deepEqual(requests.slice(checkpoint).map((r) => r.path), ["/v1/metrics"]);
+    verifyUsage(requests[checkpoint - 2].body, requests.at(-1).body);
     assert.doesNotMatch(requests.at(-1).body, /privateSkill/);
 
     config.captureContent = "full";

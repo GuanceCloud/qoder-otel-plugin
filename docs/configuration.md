@@ -116,14 +116,25 @@ Data identity:
 | `gen_ai.turn.id` / `turn_id` | Qoder `request_id`, treated as turn id. |
 | `qoder.request_id` | Compatibility copy of the same turn id. |
 
-LLM token fields:
+## CLI transcript usage
+
+For each block of consecutive assistant events, the plugin uses the last
+`message.usage` snapshot with a numeric input or output count. Repeated
+snapshots describe the same call. If there is no usable snapshot, the
+plugin falls back to the corresponding SQLite row when available.
+Qoder CLI 1.1.48 includes cache reads in `input_tokens`.
 
 | Attribute | Meaning |
 | --- | --- |
-| `gen_ai.usage.input_tokens` | Per-call input tokens reported by Qoder `prompt_tokens`. This is the real input size for that LLM request. |
-| `gen_ai.usage.cache_read.input_tokens` | Per-call cached input tokens reported by Qoder. This is a subset of `prompt_tokens`, not a value to subtract from input tokens. |
-| `gen_ai.usage.output_tokens` | Per-call completion tokens. |
-| `qoder.usage.prompt_tokens` | Raw Qoder `prompt_tokens`, the full prompt/context size for that LLM request. |
+| `gen_ai.usage.input_tokens` | Full input count from `input_tokens` or `prompt_tokens`. |
+| `gen_ai.usage.cache_read.input_tokens` | Cached subset of the input from `cache_read_input_tokens` or `cached_tokens`. |
+| `gen_ai.usage.output_tokens` | Output count from `output_tokens` or `completion_tokens`. |
+| `qoder.usage.prompt_tokens` | Compatibility copy of the full input count. |
+
+The `invoke_agent` span sums each reported token field across LLM calls.
+Missing counts stay absent and explicit zeros are preserved on spans.
+Only positive input and output counts on `llm` spans produce token metrics.
+Token counts remain available when `captureContent` is `none`.
 
 Metrics:
 
